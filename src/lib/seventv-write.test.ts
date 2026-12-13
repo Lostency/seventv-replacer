@@ -62,6 +62,32 @@ describe('createWriter', () => {
     expect(waits).toEqual([1000, 2000]);
   });
 
+  it('waits out a rate limit that outlasts the usual retries instead of calling the emote refused', async () => {
+    const waits: number[] = [];
+    let v3Calls = 0;
+    const fetchFn = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (String(url).endsWith('/v4/gql')) return answers(body(init).length, () => 'RATE_LIMIT_EXCEEDED rate limit exceeded');
+      return v3Calls++ < 7 ? limited() : ok();
+    });
+    await expect(
+      createWriter('tok', { fetchFn, pauseMs: 0, sleep: async (ms) => void waits.push(ms) }).addEmote('S', 'E', 'a'),
+    ).resolves.toBeUndefined();
+    expect(v3Calls).toBe(8);
+    expect(Math.max(...waits)).toBeLessThanOrEqual(30_000);
+  });
+
+  it('gives up on a rate limit only after minutes of waiting', async () => {
+    const waits: number[] = [];
+    const fetchFn = vi.fn(async () => limited());
+    const error = await createWriter('tok', { fetchFn, pauseMs: 0, sleep: async (ms) => void waits.push(ms) })
+      .deleteSet('S')
+      .catch((e) => e);
+    expect(error).toMatchObject({ kind: 'rate-limit' });
+    const total = waits.reduce((a, b) => a + b, 0);
+    expect(total).toBeGreaterThan(4 * 60_000);
+    expect(total).toBeLessThanOrEqual(5 * 60_000);
+  });
+
   it('falls back to one v3 request per emote when v4 can’t run the batch', async () => {
     const fetchFn = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) =>
       String(url).endsWith('/v4/gql')

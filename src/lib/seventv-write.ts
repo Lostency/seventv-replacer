@@ -106,16 +106,28 @@ export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(r
 const isTransient = (error: WriteError) =>
   error.kind === 'rate-limit' || error.kind === 'conflict' || error.kind === 'network';
 
-/** Retries rate limits, failed saves and dropped connections with exponential backoff; anything else fails at once. */
+/** 7TV's rate limit always lifts, so a rate-limited change keeps waiting, up to this long in all, before it counts as failed. */
+const RATE_LIMIT_PATIENCE_MS = 5 * 60_000;
+/** The longest single wait between tries. */
+const MAX_DELAY_MS = 30_000;
+
+/**
+ * Retries rate limits, failed saves and dropped connections with exponential backoff; anything else fails at once.
+ * Failed saves and dropped connections get `retries` tries; a rate limit is waited out for up to RATE_LIMIT_PATIENCE_MS.
+ */
 export async function withRetry<T>(fn: () => Promise<T>, options: RetryOptions = {}): Promise<T> {
   const { retries = 4, baseDelayMs = 1000, sleep: wait = sleep } = options;
+  let waited = 0;
   for (let attempt = 0; ; attempt++) {
     try {
       return await fn();
     } catch (error) {
-      const retryable = error instanceof WriteError && isTransient(error);
-      if (!retryable || attempt >= retries) throw error;
-      await wait(baseDelayMs * 2 ** attempt);
+      if (!(error instanceof WriteError) || !isTransient(error)) throw error;
+      const delay = Math.min(baseDelayMs * 2 ** attempt, MAX_DELAY_MS);
+      const waitingOutLimit = error.kind === 'rate-limit' && waited + delay <= RATE_LIMIT_PATIENCE_MS;
+      if (attempt >= retries && !waitingOutLimit) throw error;
+      await wait(delay);
+      waited += delay;
     }
   }
 }
